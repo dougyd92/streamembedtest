@@ -31,14 +31,51 @@ CHUNKS = [
 CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".model_cache")
 
 
-def memory_mb() -> float:
+def process_mb() -> float:
+    """Memory held by this Python process (resident set size)."""
     return psutil.Process().memory_info().rss / 1_000_000
+
+
+def read_bytes(path: str):
+    try:
+        with open(path) as f:
+            value = f.read().strip()
+    except OSError:
+        return None
+    if value == "max" or not value.isdigit():
+        return None
+    value = int(value)
+    # cgroup v1 reports "no limit" as a huge number
+    return None if value > 1 << 60 else value
+
+
+def container_memory():
+    """(used, limit) in MB for this container, from cgroup v2 or v1. None if unavailable."""
+    for used_path, limit_path in [
+        ("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory.max"),
+        ("/sys/fs/cgroup/memory/memory.usage_in_bytes", "/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+    ]:
+        used = read_bytes(used_path)
+        if used is not None:
+            limit = read_bytes(limit_path)
+            return used / 1_000_000, (limit / 1_000_000 if limit else None)
+    return None, None
+
+
+@st.cache_resource
+def loaded_models() -> set:
+    """Model names loaded in this process. Cached so it survives reruns and is shared across users."""
+    return set()
+
+
+LOADED = loaded_models()
 
 
 @st.cache_resource(show_spinner=False)
 def load_model(name: str):
     start = time.perf_counter()
     model = TextEmbedding(model_name=name, cache_dir=CACHE_DIR)
+    LOADED.add(name)
     return model, time.perf_counter() - start
 
 
@@ -55,21 +92,24 @@ st.caption("Runs an embedding model inside this app, with no API call.")
 
 name = st.selectbox("Model", MODELS)
 
-before = memory_mb()
 with st.spinner(f"Downloading and loading {name} (first run only)..."):
     model, load_seconds = load_model(name)
 with st.spinner("Embedding sample chunks..."):
     vectors, embed_seconds = embed_chunks(name, tuple(CHUNKS))
-after = memory_mb()
 
 col1, col2, col3 = st.columns(3)
 col1.metric("Load time (first run)", f"{load_seconds:.1f} s")
 col2.metric(f"Embed {len(CHUNKS)} chunks", f"{embed_seconds:.2f} s")
 col3.metric("Dimensions", vectors.shape[1])
 
-col4, col5 = st.columns(2)
-col4.metric("App memory now", f"{after:,.0f} MB")
-col5.metric("Total machine memory", f"{psutil.virtual_memory().total / 1_000_000:,.0f} MB")
+used, limit = container_memory()
+col4, col5, col6 = st.columns(3)
+col4.metric("Python process", f"{process_mb():,.0f} MB")
+col5.metric("Container in use", f"{used:,.0f} MB" if used is not None else "n/a")
+col6.metric("Container limit", f"{limit:,.0f} MB" if limit else "not found")
+if used is not None and limit:
+    st.progress(min(used / limit, 1.0), text=f"{used / limit:.0%} of the container's memory limit")
+st.caption(f"Models loaded in this app process: {len(LOADED)}. Each one stays in memory until the app restarts.")
 
 st.divider()
 query = st.text_input("Ask a question", "How long do I have to fight a parking ticket?")
